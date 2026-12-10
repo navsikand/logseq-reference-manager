@@ -1,4 +1,4 @@
-import { IBatchBlock } from '@logseq/libs/dist/LSPlugin'
+import { BlockEntity, IBatchBlock } from '@logseq/libs/dist/LSPlugin'
 import { format, parse, parseISO } from 'date-fns'
 
 import {
@@ -15,7 +15,6 @@ import {
   PropertyPreset,
   ZotData,
 } from '../interfaces'
-import { sha256Hex } from './asset-url'
 import { convertPropToKebabCase } from './convert-prop-to-kebab'
 import {
   type AssetImportArgs,
@@ -24,8 +23,14 @@ import {
 import { isRecycledPage } from './is-recycled-page'
 import { isSchemaAdded } from './is-schema-added'
 import { hasLogseqApiToken } from './logseq-import-edn'
+import {
+  canMaterializePdfAssets,
+  type MaterializedPdfAsset,
+  materializePdfAsset,
+} from './materialize-pdf-asset'
 import { parsePagePropChoice } from './page-props-choice'
 import { parseHtml } from './parse-html'
+import { readPdfBytes } from './read-pdf-bytes'
 import {
   applyCreatorTemplate,
   applyPageNameTemplate,
@@ -100,12 +105,6 @@ export const resolvePageName = (zotItem: ZotData): string =>
 export const resolveCreatorName = (creator: CreatorItem): string =>
   applyCreatorTemplate(logseq.settings?.creatorNameTemplate as string, creator)
 
-/** Lowercase file extension without the dot, or '' if none. */
-const extensionFromPath = (path: string): string => {
-  const dot = path.lastIndexOf('.')
-  return dot >= 0 ? path.slice(dot + 1).toLowerCase() : ''
-}
-
 /**
  * Inverse of `pathToFileUrl`: a percent-encoded `file://` URL back to a bare,
  * literal absolute path. Zotero's local API hands imported attachments their
@@ -156,47 +155,6 @@ const attachmentOnDiskPath = (att: AttachmentItem): string | null => {
 }
 
 /**
- * For a PDF backed by a file on this machine, the inputs for a first-class
- * Logseq asset block: the **bare on-disk path** stored as the asset's
- * `external-url`, the extension, and the byte size (0 when Zotero doesn't expose
- * it). Returns null for anything that shouldn't become an asset — non-PDFs, web
- * bookmarks, and imported PDFs whose bytes aren't actually on disk
- * (`enclosure.length` unset).
- *
- * The external-url is a bare path (no `file://`, no encoding), NOT a URL: Logseq's
- * own `<make-asset-url` prepends the build-correct scheme when the viewer opens it
- * — `file:` on older builds, `assets:` since nightly `20260612` (which moved the
- * renderer to `lsp://` and can no longer load `file://`). A bare path therefore
- * opens on both; a stored `file://` URL is passed to PDF.js verbatim and fails on
- * the new renderer with "Missing PDF". See `dev-notes/debugging/reading-local-files.md`.
- *
- * `linked_file` uses its bare path directly; `imported_file` / `imported_url`
- * decode Zotero's enclosure `file://` href to the same bare form.
- */
-const pdfAssetSource = (
-  att: AttachmentItem,
-): { externalUrl: string; ext: string; size: number } | null => {
-  if (!isPdfAttachment(att)) return null
-  if (att.linkMode === 'linked_file') {
-    return {
-      externalUrl: att.path,
-      ext: extensionFromPath(att.path),
-      size: 0, // not exposed by the API for linked files
-    }
-  }
-  if (att.linkMode === 'imported_file' || att.linkMode === 'imported_url') {
-    if (att.length == null) return null // bytes not on this machine
-    const path = fileUrlToPath(att.href)
-    return {
-      externalUrl: path,
-      ext: extensionFromPath(path),
-      size: att.length,
-    }
-  }
-  return null
-}
-
-/**
  * Markdown link for attachments that don't take the asset-block route — i.e.
  * everything except on-disk PDFs (those go through `emitAttachmentBlock`'s asset
  * path for the first-class viewer + annotation tooling). That leaves: non-PDF
@@ -227,53 +185,100 @@ const formatAttachmentMarkdownLink = (att: AttachmentItem): string => {
   return `${prefix}[${att.title}](${url})`
 }
 
+/** Set once, so a graph that can't materialize PDFs doesn't toast per attachment. */
+let warnedAssetMaterialization = false
+
+/** Read the Zotero file and turn it into a native asset block, or give up quietly. */
+const tryMaterializePdf = async (
+  parentUuid: string,
+  attachment: AttachmentItem,
+  onDiskPath: string,
+  ext: string,
+): Promise<MaterializedPdfAsset | null> => {
+  try {
+    const bytes = await readPdfBytes(onDiskPath)
+    return await materializePdfAsset(parentUuid, attachment.title, bytes, ext)
+  } catch (e) {
+    console.warn('[attachments] could not create a native PDF asset:', e)
+    if (!warnedAssetMaterialization) {
+      warnedAssetMaterialization = true
+      await logseq.UI.showMsg(
+        `Couldn't copy a PDF into the graph, so it was linked instead (it won't sync): ${
+          e instanceof Error ? e.message : String(e)
+        }`,
+        'warning',
+      )
+    }
+    return null
+  }
+}
+
+/** An emitted attachment block, plus where its bytes landed when it became an asset. */
+interface EmittedAttachment {
+  block: BlockEntity
+  /**
+   * Absolute path of the graph's own copy of the PDF, set only when the block
+   * is a native asset. Null means "plain link" — nothing to attach annotations to.
+   */
+  nativeAbsPath: string | null
+}
+
 /**
  * Inserts the per-attachment block under the wrapping "Attachments" heading.
- * Any PDF backed by a real on-disk file comes in as a first-class Logseq asset
- * block — `linked_file` PDFs (path on disk) and `imported_file` / `imported_url`
- * PDFs alike (Zotero's enclosure resolves to `<dataDir>/storage/<key>/<file>`;
- * see `dev-notes/zotero-attachment-paths.md`). The
- * `:logseq.property.asset/external-url` family + the `logseq.class/Asset` tag
- * make the block an asset entity, so the embedded PDF viewer's annotation
- * tooling activates without popping the "Create asset" modal on first highlight.
- * Everything else — non-PDFs, web bookmarks, and imported PDFs whose bytes
- * aren't on this machine — is a plain markdown link block.
+ *
+ * A PDF backed by a real on-disk file (`linked_file`, or `imported_file` /
+ * `imported_url` whose enclosure resolves to `<dataDir>/storage/<key>/<file>` —
+ * see `dev-notes/zotero-attachment-paths.md`) is **copied into the graph** and
+ * registered as a native asset: file at `assets/<uuid>.<ext>`, block carrying
+ * `type`/`size`/`checksum` + the `logseq.class/Asset` tag. That is what makes
+ * the PDF sync, and it's the entity annotation highlight blocks point at (see
+ * `materialize-pdf-asset.ts` for why the old external-url form could not).
+ *
+ * Everything else — non-PDFs, web bookmarks, imported PDFs whose bytes aren't on
+ * this machine, non-desktop graphs, and anything over Logseq's sync size limit —
+ * is a plain markdown link block. Deliberately no external-url asset fallback:
+ * that state is precisely a sync op that can never be satisfied.
  */
 const emitAttachmentBlock = async (
   parentUuid: string,
   attachment: AttachmentItem,
-) => {
-  const asset = pdfAssetSource(attachment)
-  if (asset) {
-    const checksum = await sha256Hex(asset.externalUrl)
+): Promise<EmittedAttachment | null> => {
+  const onDiskPath = isPdfAttachment(attachment)
+    ? attachmentOnDiskPath(attachment)
+    : null
 
-    const assetBlock = await logseq.Editor.insertBlock(
-      parentUuid,
-      attachment.title,
-      {
-        sibling: false,
-        properties: {
-          'logseq.property.asset/type': asset.ext,
-          'logseq.property.asset/external-url': asset.externalUrl,
-          'logseq.property.asset/checksum': checksum,
-          'logseq.property.asset/size': asset.size,
-        },
-      },
-    )
-    if (assetBlock?.uuid) {
-      // Parity with the drag-drop flow. Not strictly required by the `asset?`
-      // predicate (the property family is enough) but the asset-block guide
-      // recommends it for query parity.
-      await logseq.Editor.addBlockTag(assetBlock.uuid, 'logseq.class/Asset')
+  if (onDiskPath) {
+    if (await canMaterializePdfAssets()) {
+      // Always `.pdf`, never the filename's extension: PDF detection also
+      // accepts `application/pdf` on a file named e.g. `paper.bin`, and
+      // annotation discovery keys off `logseq.property.asset/type` = 'pdf'.
+      const materialized = await tryMaterializePdf(
+        parentUuid,
+        attachment,
+        onDiskPath,
+        'pdf',
+      )
+      if (materialized) {
+        return {
+          block: materialized.block,
+          nativeAbsPath: materialized.absPath,
+        }
+      }
+    } else if (!warnedAssetMaterialization) {
+      warnedAssetMaterialization = true
+      await logseq.UI.showMsg(
+        "This graph can't take copied files yet, so PDFs are linked instead of synced. Annotations still import on desktop.",
+        'warning',
+      )
     }
-    return assetBlock
   }
 
-  return logseq.Editor.insertBlock(
+  const block = await logseq.Editor.insertBlock(
     parentUuid,
     formatAttachmentMarkdownLink(attachment),
     { sibling: false },
   )
+  return block ? { block, nativeAbsPath: null } : null
 }
 
 /**
@@ -663,11 +668,9 @@ export const handleZotInDb = async (
       }
 
       for (const attachment of filteredAttachments) {
-        const attachmentBlock = await emitAttachmentBlock(
-          headerBlock.uuid,
-          attachment,
-        )
-        if (!attachmentBlock) continue
+        const emitted = await emitAttachmentBlock(headerBlock.uuid, attachment)
+        if (!emitted) continue
+        const attachmentBlock = emitted.block
 
         await logseq.Editor.upsertBlockProperty(
           attachmentBlock.uuid,
@@ -675,15 +678,14 @@ export const handleZotInDb = async (
           attachment.key,
         )
 
-        // A PDF backed by a real on-disk file became a first-class asset block
-        // (pdfAssetSource non-null). That's what annotations attach to — record
-        // it as an import target.
-        const onDisk = attachmentOnDiskPath(attachment)
-        if (pdfAssetSource(attachment) && onDisk) {
+        // Only a native asset block can carry highlight geometry — it is the
+        // entity the viewer and the `Pdf-annotation` records point at. A plain
+        // link block has no asset, so it gets no annotations.
+        if (emitted.nativeAbsPath) {
           annotationTargets.push({
             assetUuid: attachmentBlock.uuid,
             pageTitle: pageName,
-            absPath: onDisk,
+            absPath: emitted.nativeAbsPath,
             attachmentKey: attachment.key,
           })
         }

@@ -111,6 +111,9 @@ export const SearchItem = ({
   const [activeIndex, setActiveIndex] = useState(0)
 
   const containerRef = useRef<HTMLDivElement>(null)
+  // Guards against a second pick landing while the first import is in flight
+  // (the popup stays interactive until it hides). See handlePick.
+  const importInFlightRef = useRef(false)
   const firstRenderRef = useRef(true)
 
   // First mount needs nothing — autoFocus and the CSS keyframe handle entry.
@@ -151,15 +154,25 @@ export const SearchItem = ({
       // re-renders it reactively), THEN navigate. Doing updateBlock after
       // pushState writes to an offscreen page — DB updates, but the frontend
       // keeps a stale render of the journal block until manual reload.
+      // Defensive: the popup stays on screen and keeps accepting input while
+      // the first import is in flight, so a second click/Enter can land here.
+      // Cheap insurance against a doubled write; the root cause of the
+      // [[uuid]][[uuid]] source block seen in the wild is still unconfirmed.
+      if (importInFlightRef.current) return
+      importInFlightRef.current = true
       setImporting(item)
-      const pageName = await insertZotIntoGraph(item, { navigate: false })
-      if (pageName) {
-        await logseq.Editor.updateBlock(uuid, `[[${pageName}]]`)
-        logseq.App.pushState('page', { name: pageName.toLowerCase() })
+      try {
+        const pageName = await insertZotIntoGraph(item, { navigate: false })
+        if (pageName) {
+          await logseq.Editor.updateBlock(uuid, `[[${pageName}]]`)
+          logseq.App.pushState('page', { name: pageName.toLowerCase() })
+        }
+        logseq.hideMainUI()
+        setQuery('')
+      } finally {
+        importInFlightRef.current = false
+        setImporting(null)
       }
-      logseq.hideMainUI()
-      setQuery('')
-      setImporting(null)
     },
     [uuid],
   )

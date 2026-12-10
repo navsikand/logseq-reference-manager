@@ -35,3 +35,20 @@ export const sha256Hex = async (s: string): Promise<string> => {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('')
 }
+
+/**
+ * SHA-256 hex digest of a file's bytes — the form Logseq uses for
+ * `:logseq.property.asset/checksum` (`deps/db/src/logseq/db/frontend/asset.cljs`,
+ * `<get-file-array-buffer-checksum`). Distinct from `sha256Hex`, which hashes a
+ * *string* (a path) and therefore can never match a file's checksum.
+ */
+export const sha256HexOfBytes = async (bytes: Uint8Array): Promise<string> => {
+  // Copy into a plain ArrayBuffer: `crypto.subtle.digest` is typed against
+  // `ArrayBuffer`-backed views, and the bytes we get may be any Uint8Array.
+  const copy = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(copy).set(bytes)
+  const hash = await crypto.subtle.digest('SHA-256', copy)
+  return Array.from(new Uint8Array(hash))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('')
+}

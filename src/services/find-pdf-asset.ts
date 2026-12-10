@@ -1,17 +1,26 @@
 /**
  * Locate the PDF asset block(s) on an existing reference page, for the
  * "Sync annotations" path (where, unlike fresh import, we don't already hold the
- * asset uuid). Each plugin-created PDF asset block carries
- * `:logseq.property.asset/external-url` (→ the on-disk path) and the plugin's
- * `zotero-attachment-key` (→ the Zotero attachment, for the Zotero fallback). The
- * host page title is what `build-import` matches on, so we read it too.
+ * asset uuid). Two kinds of block qualify:
+ *
+ * - **Native assets** (what this fork now creates): the PDF was copied into the
+ *   graph, so the file is `assets/<uuid>.<ext>` under the graph dir — resolvable
+ *   from the graph root, and syncable.
+ * - **External-url assets** (pages imported before this fork): the file lives
+ *   outside the graph and is read through `:logseq.property.asset/external-url`.
+ *
+ * Both carry the plugin's `zotero-attachment-key`, which the Zotero-database
+ * fallback needs. The host page title is what `build-import` matches on, so we
+ * read it too.
  */
 import type { BlockEntity } from '@logseq/libs/dist/LSPlugin'
 
 import { ZOTERO_ATTACHMENT_KEY_PROP } from '../constants'
 import { externalUrlToPath } from './asset-url'
+import { graphAssetsRoot, joinAssetPath } from './materialize-pdf-asset'
 
 const ASSET_EXTERNAL_URL_PROP = ':logseq.property.asset/external-url'
+const ASSET_TYPE_PROP = ':logseq.property.asset/type'
 
 export interface PdfAssetTarget {
   /** uuid of the Logseq asset block the annotations attach to. */
@@ -57,16 +66,36 @@ export const findPdfAssetsForPage = async (
   if (!tree) return []
 
   const targets: PdfAssetTarget[] = []
+  // Null on non-desktop graphs (`memory://…`), where native files are not
+  // reachable; external-url targets below still resolve.
+  const assetsRoot = await graphAssetsRoot()
+
   for (const block of flatten(tree)) {
     const props = await logseq.Editor.getBlockProperties(block.uuid)
-    const url = props?.[ASSET_EXTERNAL_URL_PROP] as string | undefined
-    if (!url) continue
+    if (!props) continue
+
     const attachmentKey =
-      (props?.[ZOTERO_ATTACHMENT_KEY_PROP] as string | undefined) ?? null
+      (props[ZOTERO_ATTACHMENT_KEY_PROP] as string | undefined) ?? null
+
+    const url = props[ASSET_EXTERNAL_URL_PROP] as string | undefined
+    if (url) {
+      targets.push({
+        assetUuid: block.uuid,
+        pageTitle,
+        absPath: externalUrlToPath(url),
+        attachmentKey,
+      })
+      continue
+    }
+
+    const assetType = (
+      props[ASSET_TYPE_PROP] as string | undefined
+    )?.toLowerCase()
+    if (assetType !== 'pdf' || !assetsRoot) continue
     targets.push({
       assetUuid: block.uuid,
       pageTitle,
-      absPath: externalUrlToPath(url),
+      absPath: joinAssetPath(assetsRoot, block.uuid, assetType),
       attachmentKey,
     })
   }
